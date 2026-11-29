@@ -1,0 +1,182 @@
+(() => {
+  const header = document.querySelector(".site-header");
+  const nav = header?.querySelector(".main-nav");
+  const toggle = header?.querySelector(".menu-toggle");
+
+  if (nav && toggle) {
+    nav.id = "primary-navigation";
+    toggle.setAttribute("aria-controls", nav.id);
+    toggle.setAttribute("aria-expanded", "false");
+
+    const closeMenu = () => {
+      nav.classList.remove("is-open");
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.setAttribute("aria-label", "Abrir menu");
+    };
+
+    toggle.addEventListener("click", () => {
+      const isOpen = nav.classList.toggle("is-open");
+      toggle.setAttribute("aria-expanded", String(isOpen));
+      toggle.setAttribute("aria-label", isOpen ? "Fechar menu" : "Abrir menu");
+    });
+
+    nav.addEventListener("click", (event) => {
+      if (event.target.closest("a")) closeMenu();
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeMenu();
+    });
+
+    const links = [...nav.querySelectorAll('a[href^="#"]')];
+    const sections = links
+      .map((link) => document.querySelector(link.getAttribute("href")))
+      .filter(Boolean);
+
+    if ("IntersectionObserver" in window) {
+      const observer = new IntersectionObserver(
+        (entries) => {
+          const visible = entries
+            .filter((entry) => entry.isIntersecting)
+            .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
+          if (!visible) return;
+          links.forEach((link) => {
+            const active = link.hash === `#${visible.target.id}`;
+            link.classList.toggle("active", active);
+            if (active) link.setAttribute("aria-current", "location");
+            else link.removeAttribute("aria-current");
+          });
+        },
+        { rootMargin: "-24% 0px -58% 0px", threshold: [0, 0.15, 0.35, 0.6] },
+      );
+      sections.forEach((section) => observer.observe(section));
+    }
+  }
+
+  const status = document.querySelector("#youtube-feed-status");
+  const cards = new Map(
+    [...document.querySelectorAll("[data-feed-card]")].map((card) => [
+      card.dataset.feedCard,
+      card,
+    ]),
+  );
+  if (!cards.size) return;
+
+  const validVideoId = (id) => typeof id === "string" && /^[A-Za-z0-9_-]{11}$/.test(id);
+
+  function safeYoutubeUrl(value) {
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:") return null;
+      if (!/(^|\.)youtube\.com$/i.test(url.hostname)) return null;
+      return url.href;
+    } catch {
+      return null;
+    }
+  }
+
+  function formatPublished(published, kind, isLive) {
+    if (isLive) return "Transmissão ao vivo agora";
+    if (!published) return kind === "shorts" ? "Short mais recente do canal" : "Live mais recente do canal";
+    const date = new Date(published);
+    if (Number.isNaN(date.getTime())) return kind === "shorts" ? "Short mais recente do canal" : "Live mais recente do canal";
+    return `publicado em ${new Intl.DateTimeFormat("pt-BR", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    }).format(date)}`;
+  }
+
+  function updateCard(kind, item) {
+    const card = cards.get(kind);
+    if (!card || !item) return;
+
+    const safeHref = safeYoutubeUrl(item.href);
+    if (!safeHref) return;
+
+    const title = typeof item.title === "string" && item.title.trim()
+      ? item.title.trim()
+      : kind === "shorts"
+        ? "Short mais recente de EAIDOKY"
+        : "Transmissão mais recente de EAIDOKY";
+    const titleElement = card.querySelector("[data-feed-title]");
+    const dateElement = card.querySelector("[data-feed-published]");
+    const link = card.querySelector("[data-feed-link]");
+    const image = card.querySelector("[data-feed-image]");
+    const label = card.querySelector("[data-feed-label]");
+    const badge = card.querySelector("[data-feed-badge]");
+    const isLive = kind === "live" && item.isLive === true;
+
+    if (titleElement) titleElement.textContent = title;
+    if (dateElement) dateElement.textContent = formatPublished(item.published, kind, isLive);
+    if (link) {
+      link.href = safeHref;
+      link.setAttribute("aria-label", `Abrir ${kind === "shorts" ? "Short" : "live"}: ${title}`);
+    }
+    if (label) label.textContent = kind === "shorts" ? "SHORTS" : isLive ? "AO VIVO" : "LIVE";
+    if (badge) badge.textContent = isLive ? "AO VIVO" : kind === "shorts" ? "SHORT RECENTE" : "ÚLTIMA LIVE";
+
+    if (image && validVideoId(item.id)) {
+      image.src = `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`;
+      image.alt = `Miniatura do YouTube: ${title}`;
+    }
+    card.dataset.live = String(isLive);
+  }
+
+  function setStatus(message, state, time) {
+    if (status) {
+      status.textContent = message;
+      status.dataset.state = state;
+    }
+    const alert = document.querySelector(".content-alert");
+    const label = alert?.querySelector("strong");
+    const sync = alert?.querySelector("small");
+    if (label) label.textContent = state === "connected" ? "Feed conectado" : "Feed instável";
+    if (sync) sync.textContent = state === "connected" ? `sincronizado às ${time ?? "agora"}` : "mantendo os últimos links";
+  }
+
+  let lastAttemptAt = 0;
+  let requestInProgress = false;
+
+  async function refreshYoutubeFeed() {
+    if (requestInProgress || document.visibilityState === "hidden") return;
+    requestInProgress = true;
+    lastAttemptAt = Date.now();
+
+    try {
+      const response = await fetch("/api/youtube-feed", {
+        headers: { accept: "application/json" },
+        cache: "no-store",
+      });
+      if (!response.ok) throw new Error(`Feed respondeu ${response.status}`);
+      const feed = await response.json();
+      if (!Array.isArray(feed.items)) throw new Error("Formato de feed inválido");
+
+      for (const item of feed.items) {
+        if (item.type === "live" || item.type === "shorts") updateCard(item.type, item);
+      }
+
+      const checkedAt = feed.fetchedAt ? new Date(feed.fetchedAt) : new Date();
+      const time = Number.isNaN(checkedAt.getTime())
+        ? "agora"
+        : new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit" }).format(checkedAt);
+      setStatus(
+        feed.stale ? `YouTube instável; mantendo os últimos links (${time}).` : `Atualizado às ${time} · nova consulta a cada 60 s.`,
+        feed.stale ? "stale" : "connected",
+        time,
+      );
+    } catch {
+      setStatus("Mantendo os links atuais; nova tentativa automática em até 60 s.", "stale");
+    } finally {
+      requestInProgress = false;
+    }
+  }
+
+  void refreshYoutubeFeed();
+  window.setInterval(refreshYoutubeFeed, 60_000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && Date.now() - lastAttemptAt >= 60_000) {
+      void refreshYoutubeFeed();
+    }
+  });
+})();
